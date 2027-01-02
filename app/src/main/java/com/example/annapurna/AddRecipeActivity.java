@@ -55,6 +55,9 @@ public class AddRecipeActivity extends BaseActivity {
     private final Handler autoImportHandler = new Handler(Looper.getMainLooper());
     private Runnable pendingAutoImportRunnable;
     private String lastAutoImportedUrl = "";
+    // Queued link being retried on this screen; it leaves the queue only once saved.
+    private String queuedRetryUrl = "";
+    private boolean queuedRetryImported = false;
     private boolean isPopulatingExistingRecipe = false;
     private boolean labelsLoaded = false;
     // True when this instance recreated a form that was already populated, so
@@ -195,6 +198,8 @@ public class AddRecipeActivity extends BaseActivity {
             // STATE_FORM_RESTORED is only set when the previous instance had a
             // populated form; a rotation during the first load still populates.
             restoredForm = savedInstanceState.getBoolean("STATE_FORM_RESTORED", true);
+            queuedRetryUrl = savedInstanceState.getString("STATE_QUEUED_RETRY_URL", "");
+            queuedRetryImported = savedInstanceState.getBoolean("STATE_QUEUED_RETRY_IMPORTED", false);
             awaitingViewStateRestore = true;
             selectedVideoPath = savedInstanceState.getString("STATE_VIDEO_PATH", "");
             currentVideoSource = savedInstanceState.getString("STATE_VIDEO_SOURCE", LinkParserUtil.SOURCE_LOCAL);
@@ -296,6 +301,8 @@ public class AddRecipeActivity extends BaseActivity {
     protected void onSaveInstanceState(Bundle outState) {
         super.onSaveInstanceState(outState);
         outState.putString("STATE_VIDEO_PATH", selectedVideoPath);
+        outState.putString("STATE_QUEUED_RETRY_URL", queuedRetryUrl);
+        outState.putBoolean("STATE_QUEUED_RETRY_IMPORTED", queuedRetryImported);
         outState.putString("STATE_VIDEO_SOURCE", currentVideoSource);
         outState.putString("STATE_THUMBNAIL_URL", generatedThumbnailUrl);
         outState.putString("STATE_META_COOKWARE", metaCookware);
@@ -691,6 +698,7 @@ public class AddRecipeActivity extends BaseActivity {
         binding.btnImportWebUrl.setOnClickListener(v -> {
             if (isCurrentlyImporting) {
                 if (addRecipeViewModel != null) addRecipeViewModel.cancelActiveImport();
+                abandonQueuedRetry();
                 setImportingUi(false);
                 return;
             }
@@ -751,6 +759,9 @@ public class AddRecipeActivity extends BaseActivity {
             @Override public void onImportUrlRequested(String url) {
                 binding.editVideoUrl.setText(url);
                 importRecipeFromWebUrl(url, false);
+            }
+            @Override public void onRetryQueuedRequested(String url) {
+                retryQueuedImport(url);
             }
             @Override public void onTranslateAgainRequested() {
                 triggerManualRetranslate();
@@ -832,6 +843,40 @@ public class AddRecipeActivity extends BaseActivity {
         });
     }
 
+    private void retryQueuedImport(String url) {
+        abandonQueuedRetry();
+        if (!ImportQueueStore.beginRetry(url)) {
+            Toast.makeText(this, R.string.import_tools_queue_retry_busy, Toast.LENGTH_SHORT).show();
+            return;
+        }
+        ImportQueueStore.resetRetry(this, url);
+        queuedRetryUrl = url;
+        binding.editVideoUrl.setText(url);
+        importRecipeFromWebUrl(url, false);
+    }
+
+    /** Keeps the link queued with the reason, so it can be retried or removed. */
+    private void failQueuedRetry(String reason, long retryAfterMs) {
+        if (queuedRetryUrl.isEmpty()) return;
+        ImportQueueStore.failRetry(this, queuedRetryUrl, reason, retryAfterMs);
+        queuedRetryUrl = "";
+        queuedRetryImported = false;
+    }
+
+    private void abandonQueuedRetry() {
+        if (queuedRetryUrl.isEmpty()) return;
+        ImportQueueStore.endRetry(queuedRetryUrl);
+        queuedRetryUrl = "";
+        queuedRetryImported = false;
+    }
+
+    private void completeQueuedRetry() {
+        if (queuedRetryUrl.isEmpty() || !queuedRetryImported) return;
+        ImportQueueStore.remove(this, queuedRetryUrl);
+        queuedRetryUrl = "";
+        queuedRetryImported = false;
+    }
+
     private void observeImportViewModel() {
         addRecipeViewModel.getImportingState().observe(this, importing ->
                 setImportingUi(Boolean.TRUE.equals(importing)));
@@ -839,6 +884,7 @@ public class AddRecipeActivity extends BaseActivity {
             if (outcome == null) return;
             addRecipeViewModel.clearImportOutcome();
             if (outcome.failed || outcome.parsed == null) {
+                failQueuedRetry("network_error", 0L);
                 if (!outcome.isAutoTrigger) {
                     Toast.makeText(this, R.string.toast_web_import_failed, Toast.LENGTH_SHORT).show();
                 }
@@ -1128,13 +1174,11 @@ public class AddRecipeActivity extends BaseActivity {
         if ("text/plain".equals(type) || "text/html".equals(type)) {
             String sharedText = ReliabilityAndStorageUtil.sanitizeIncomingShareText(rawShared);
             if (!sharedText.isEmpty()) {
-                if (LinkParserUtil.isUnsupportedSocialUrl(sharedText)) {
-                    binding.editVideoUrl.setText(LinkParserUtil.extractUrl(sharedText));
-                    return;
-                }
-                java.util.List<String> allUrls = LinkParserUtil.extractAllUrls(sharedText);
+                List<String> allUrls = LinkParserUtil.extractAllUrls(sharedText);
                 if (allUrls.size() >= 2) {
                     showMultiUrlPicker(allUrls, true);
+                } else if (LinkParserUtil.isUnsupportedSocialUrl(sharedText)) {
+                    binding.editVideoUrl.setText(LinkParserUtil.extractUrl(sharedText));
                 } else {
                     String extractedUrl = LinkParserUtil.normalizeWebUrl(sharedText);
                     if (extractedUrl.startsWith("https://") || extractedUrl.startsWith("http://")) {
@@ -1497,14 +1541,16 @@ public class AddRecipeActivity extends BaseActivity {
         recipe.setVideoPath(selectedVideoPath);
         recipe.setVideoSource(currentVideoSource);
         recipe.setThumbnailUrl(generatedThumbnailUrl);
-
+        recipe.setUpdatedAtMillis(System.currentTimeMillis());
         List<String> labelNames = RecipeLabelUtil.parseLabelInput(safeText(binding.editLabels));
         if (existingRecipe != null) {
             ReliabilityAndStorageUtil.clearDraft(this);
             if (!labelsLoaded) {
                 recipeViewModel.updateRecipe(recipe);
+                completeQueuedRetry();
             } else {
                 recipeViewModel.updateWithLabels(recipe, labelNames);
+                completeQueuedRetry();
             }
             Toast.makeText(this, R.string.toast_recipe_updated, Toast.LENGTH_SHORT).show();
             finish();
@@ -1528,12 +1574,14 @@ public class AddRecipeActivity extends BaseActivity {
                     if (dupes.isEmpty()) {
                         ReliabilityAndStorageUtil.clearDraft(this);
                         recipeViewModel.insertWithLabels(recipe, labelNames);
+                        completeQueuedRetry();
                         Toast.makeText(this, R.string.toast_recipe_saved, Toast.LENGTH_SHORT).show();
                         finish();
                     } else {
                         AddRecipeDialogHelper.showNearDuplicateConfirmDialog(this, dupes, () -> {
                             ReliabilityAndStorageUtil.clearDraft(this);
                             recipeViewModel.insertWithLabels(recipe, labelNames);
+                            completeQueuedRetry();
                             Toast.makeText(this, R.string.toast_recipe_saved, Toast.LENGTH_SHORT).show();
                             finish();
                         }, () -> setSaveInFlight(false));
@@ -1543,6 +1591,7 @@ public class AddRecipeActivity extends BaseActivity {
         } else {
             ReliabilityAndStorageUtil.clearDraft(this);
             recipeViewModel.insertWithLabels(recipe, labelNames);
+            completeQueuedRetry();
             Toast.makeText(this, R.string.toast_recipe_saved, Toast.LENGTH_SHORT).show();
             finish();
         }
@@ -1575,7 +1624,13 @@ public class AddRecipeActivity extends BaseActivity {
             }
             return;
         }
+        // Importing a different link means the queued one is no longer being retried here.
+        if (!queuedRetryUrl.isEmpty() && !LinkParserUtil.isSameImportUrl(cleanUrl, queuedRetryUrl)
+                && !cleanUrl.equals(LinkParserUtil.normalizeWebUrl(queuedRetryUrl))) {
+            abandonQueuedRetry();
+        }
         if (!ImportQueueStore.isOnline(this)) {
+            abandonQueuedRetry();
             ImportQueueStore.enqueue(this, cleanUrl);
             if (!isAutoTrigger) {
                 Toast.makeText(this, R.string.toast_offline_queued, Toast.LENGTH_LONG).show();
@@ -1618,6 +1673,7 @@ public class AddRecipeActivity extends BaseActivity {
                 && finalParsed.name.isEmpty() && finalParsed.chef.isEmpty()
                 && !finalParsed.hasRichDetails && finalParsed.notes.isEmpty()
                 && finalParsed.thumbnailUrl.isEmpty()) {
+            failQueuedRetry("incomplete_or_blocked", finalParsed.retryAfterMs);
             if (!isAutoTrigger) {
                 Toast.makeText(this, R.string.toast_web_import_failed, Toast.LENGTH_SHORT).show();
             }
@@ -1741,7 +1797,11 @@ public class AddRecipeActivity extends BaseActivity {
             if (safeText(binding.editVideoUrl).isEmpty() && !finalParsed.sourceUrl.isEmpty()) {
                 binding.editVideoUrl.setText(finalParsed.sourceUrl);
             }
-            if (finalParsed.httpStatus == 429) {
+            if (!queuedRetryUrl.isEmpty()) {
+                failQueuedRetry(finalParsed.httpStatus == 429 ? "rate_limited_429" : "incomplete_or_blocked",
+                        finalParsed.retryAfterMs);
+                Toast.makeText(this, R.string.toast_import_blocked_manual_entry, Toast.LENGTH_LONG).show();
+            } else if (finalParsed.httpStatus == 429) {
                 ImportQueueStore.enqueue(this, finalParsed.sourceUrl);
                 ImportQueueStore.recordFailure(this, finalParsed.sourceUrl,
                         "rate_limited_429", finalParsed.retryAfterMs);
@@ -1753,6 +1813,8 @@ public class AddRecipeActivity extends BaseActivity {
             }
             return;
         }
+
+        queuedRetryImported = !queuedRetryUrl.isEmpty();
 
         if (!finalParsed.sourceUrl.isEmpty() && addRecipeViewModel != null) {
             int excludeId = existingRecipe != null ? existingRecipe.getId() : -1;
@@ -1841,6 +1903,7 @@ public class AddRecipeActivity extends BaseActivity {
         super.onDestroy();
         AddRecipeImportHelper.setActiveStageListener(null);
         autoImportHandler.removeCallbacksAndMessages(null);
+        if (isFinishing()) abandonQueuedRetry();
         if (isFinishing() && addRecipeViewModel != null) {
             addRecipeViewModel.cancelActiveImport();
         }

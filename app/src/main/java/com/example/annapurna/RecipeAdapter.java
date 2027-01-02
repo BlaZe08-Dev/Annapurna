@@ -6,11 +6,13 @@ package com.example.annapurna;
 import android.content.Context;
 import android.net.Uri;
 import android.view.LayoutInflater;
+import android.view.Menu;
 import android.view.View;
 import android.view.ViewGroup;
 import android.widget.CheckBox;
 import android.widget.ImageButton;
 import android.widget.ImageView;
+import android.widget.PopupMenu;
 import android.widget.TextView;
 
 import androidx.annotation.NonNull;
@@ -41,6 +43,8 @@ import android.view.MotionEvent;
  */
 public class RecipeAdapter extends ListAdapter<RecipeEntity, RecipeAdapter.RecipeViewHolder> {
 
+    private static final int MENU_DUPLICATE = 1;
+
     public interface OnRecipeClickListener {
         void onRecipeClick(RecipeEntity recipe);
 
@@ -48,6 +52,9 @@ public class RecipeAdapter extends ListAdapter<RecipeEntity, RecipeAdapter.Recip
         }
 
         default void onFavoriteToggle(RecipeEntity recipe) {
+        }
+
+        default void onDuplicateRecipe(RecipeEntity recipe) {
         }
     }
 
@@ -190,6 +197,7 @@ public class RecipeAdapter extends ListAdapter<RecipeEntity, RecipeAdapter.Recip
         private final TextView txtIngredientsCount;
         private final TextView txtStepsCount;
         private final ImageButton btnFavorite;
+        private final ImageButton btnMoreOptions;
         private final CheckBox selectionCheck;
         private final ImageView imgVideoBadge;
 
@@ -213,6 +221,7 @@ public class RecipeAdapter extends ListAdapter<RecipeEntity, RecipeAdapter.Recip
             txtStepsCount = itemView.findViewById(R.id.txtItemStepsCount);
             selectionCheck = itemView.findViewById(R.id.checkRecipeSelected);
             btnFavorite = itemView.findViewById(R.id.btnItemFavorite);
+            btnMoreOptions = itemView.findViewById(R.id.btnItemMoreOptions);
             imgVideoBadge = itemView.findViewById(R.id.imgItemVideoBadge);
 
             itemView.setOnLongClickListener(v -> {
@@ -399,6 +408,21 @@ public class RecipeAdapter extends ListAdapter<RecipeEntity, RecipeAdapter.Recip
                 );
                 btnFavorite.setOnClickListener(v -> {
                     if (listener != null) listener.onFavoriteToggle(recipe);
+                });
+            }
+
+            if (btnMoreOptions != null) {
+                btnMoreOptions.setContentDescription(
+                        ctx.getString(R.string.desc_recipe_options, recipe.getName()));
+                btnMoreOptions.setOnClickListener(v -> {
+                    PopupMenu popup = new PopupMenu(ctx, btnMoreOptions);
+                    popup.getMenu().add(Menu.NONE, MENU_DUPLICATE, Menu.NONE, R.string.action_duplicate);
+                    popup.setOnMenuItemClickListener(item -> {
+                        if (item.getItemId() != MENU_DUPLICATE || listener == null) return false;
+                        listener.onDuplicateRecipe(recipe);
+                        return true;
+                    });
+                    popup.show();
                 });
             }
 
