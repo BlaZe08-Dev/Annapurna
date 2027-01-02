@@ -76,6 +76,9 @@ public final class PdfRecipeTextExtractor {
             return failed(Error.PASSWORD);
         } catch (IOException | RuntimeException e) {
             return failed(Error.BROKEN);
+        } catch (NoClassDefFoundError e) {
+            // Certificate-encrypted PDFs need the excluded bcpkix classes.
+            return failed(Error.BROKEN);
         } finally {
             closeQuietly(document);
         }
